@@ -1,0 +1,27 @@
+name: infra
+
+on:
+  push:
+    paths:
+      - "deploy/**"
+      - "tests/infrastructure/**"
+      - ".github/workflows/infra.yml"
+      - "docs/INSTALLATION.md"
+  pull_request:
+    paths:
+      - "deploy/**"
+      - "tests/infrastructure/**"
+      - ".github/workflows/infra.yml"
+      - "docs/INSTALLATION.md"
+
+jobs:
+  infra:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: shellcheck
+        run: sudo apt-get update && sudo apt-get install -y shellcheck
+      - name: static checks
+        run: ./tests/infrastructure/run.sh --static
+      - name: compose clickhouse smoke
+        run: ./tests/infrastructure/run.sh

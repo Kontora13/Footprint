@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Native BACKUP DATABASE footprint to a dedicated volume (not the data disk).
+set -euo pipefail
+
+LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")/lib" && pwd)"
+# shellcheck disable=SC1091
+source "$LIB/common.sh"
+# shellcheck disable=SC1091
+source "$LIB/compose.sh"
+# shellcheck disable=SC1091
+source "$LIB/secrets.sh"
+# shellcheck disable=SC1091
+source "$LIB/clickhouse.sh"
+
+DEPLOY_DIR="$(deploy_dir)"
+PROJECT="${FOOTPRINT_COMPOSE_PROJECT:-footprint}"
+ENV_FILE=""
+KEEP_DAYS="${CH_BACKUP_KEEP_DAYS:-7}"
+BACKUP_NAME=""
+
+usage() {
+  cat <<'EOF'
+clickhouse-backup — native BACKUP DATABASE footprint
+
+Использование:
+  clickhouse-backup [--project NAME] [--env-file FILE] [--keep-days N] [--name NAME]
+
+Архив пишется на диск backups (/var/lib/clickhouse-backup), не на том данных.
+Рядом сохраняются версия образа, список таблиц и время. Секреты не входят.
+EOF
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --project) PROJECT=$2; shift 2 ;;
+    --env-file) ENV_FILE=$2; shift 2 ;;
+    --keep-days) KEEP_DAYS=$2; shift 2 ;;
+    --name) BACKUP_NAME=$2; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) die "неизвестный аргумент: $1" ;;
+  esac
+done
+
+if [ -n "$ENV_FILE" ]; then
+  load_env_file "$ENV_FILE"
+elif [ -f "$DEPLOY_DIR/.env" ]; then
+  load_env_file "$DEPLOY_DIR/.env"
+fi
+PROJECT="${FOOTPRINT_COMPOSE_PROJECT:-$PROJECT}"
+load_selection
+have_clickhouse_component || die "storage/clickhouse не выбран"
+
+[[ $KEEP_DAYS =~ ^[0-9]+$ ]] || die "некорректный --keep-days"
+[ "$KEEP_DAYS" -ge 1 ] || die "--keep-days должен быть >= 1"
+
+if [ -z "$BACKUP_NAME" ]; then
+  BACKUP_NAME="footprint-$(date -u +%Y%m%dT%H%M%SZ)"
+fi
+[[ $BACKUP_NAME =~ ^[A-Za-z0-9._-]+$ ]] || die "некорректное имя бэкапа"
+
+ZIP="${BACKUP_NAME}.zip"
+META="${BACKUP_NAME}.meta"
+
+start=$(date +%s)
+log "BACKUP DATABASE footprint -> File('/var/lib/clickhouse-backup/$ZIP')"
+
+settings=""
+if [ -n "${CH_BACKUP_PASSWORD_FILE:-}" ]; then
+  local_pw_file="$(resolve_path "$DEPLOY_DIR" "$CH_BACKUP_PASSWORD_FILE")"
+  [ -f "$local_pw_file" ] || die "нет CH_BACKUP_PASSWORD_FILE: $local_pw_file"
+  zip_pw="$(read_secret_file "$local_pw_file")"
+  settings=" SETTINGS password=$(sql_quote "$zip_pw")"
+fi
+
+backup_sql="BACKUP DATABASE footprint TO File('/var/lib/clickhouse-backup/$ZIP')$settings"
+if [ -n "$settings" ]; then
+  backup_sql="SET log_queries=0; ${backup_sql}"
+fi
+if ! compose_cmd exec -T "$CH_SERVICE" \
+  clickhouse-client --config-file /etc/clickhouse-client/footprint-admin.xml --multiquery --query "$backup_sql"; then
+  die "BACKUP не выполнен; рабочее хранилище не изменялось"
+fi
+
+end=$(date +%s)
+duration=$((end - start))
+
+ch_exec_sql "SELECT version()" >"/tmp/${BACKUP_NAME}.version" 2>/dev/null || true
+{
+  printf 'name=%s\n' "$BACKUP_NAME"
+  printf 'created_utc=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  printf 'duration_seconds=%s\n' "$duration"
+  printf 'project=%s\n' "$PROJECT"
+  printf 'image=%s\n' "${CH_IMAGE:-unknown}"
+  printf 'component=storage/clickhouse\n'
+} | compose_cmd exec -T "$CH_SERVICE" sh -c "cat > /var/lib/clickhouse-backup/$META"
+
+compose_cmd exec -T "$CH_SERVICE" sh -c "clickhouse-client --config-file /etc/clickhouse-client/footprint-admin.xml --query \"SELECT name, engine FROM system.tables WHERE database='footprint' FORMAT TSV\" > /var/lib/clickhouse-backup/${BACKUP_NAME}.tables" || true
+
+size="$(compose_cmd exec -T "$CH_SERVICE" sh -c "wc -c < /var/lib/clickhouse-backup/$ZIP" | tr -d '[:space:]')"
+log "готово: $ZIP bytes=${size:-unknown} duration=${duration}s"
+
+# Retention: delete zip+sidecar older than KEEP_DAYS (mtime).
+compose_cmd exec -T "$CH_SERVICE" sh -c "find /var/lib/clickhouse-backup -maxdepth 1 -type f -name 'footprint-*.zip' -mtime +$KEEP_DAYS -print -delete; find /var/lib/clickhouse-backup -maxdepth 1 -type f \\( -name 'footprint-*.meta' -o -name 'footprint-*.tables' \\) -mtime +$KEEP_DAYS -delete" || true
+
+log "бэкап лежит на томе storage-clickhouse-backup; не храните единственную копию на диске данных"

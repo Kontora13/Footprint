@@ -1,0 +1,5 @@
+<clickhouse>
+    <!-- IPv4 inside Compose. IPv6 is optional (listen_try). -->
+    <listen_host>0.0.0.0</listen_host>
+    <listen_try>1</listen_try>
+</clickhouse>

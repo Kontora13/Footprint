@@ -1,0 +1,65 @@
+# Component: storage/clickhouse
+# Paths are relative to deploy/ (the first Compose file), not this directory.
+
+services:
+  storage-clickhouse:
+    image: ${CH_IMAGE:-clickhouse/clickhouse-server:25.8.12.129@sha256:356f0bbb1c4bade74ca32637e944d8f42109d18f13c51f991ba334f0f0749d20}
+    restart: unless-stopped
+    stop_grace_period: ${CH_STOP_GRACE:-60s}
+    mem_limit: ${CH_MEM_LIMIT:-4g}
+    mem_reservation: ${CH_MEM_RESERVATION:-1g}
+    cpus: ${CH_CPUS:-2}
+    shm_size: ${CH_SHM_SIZE:-256m}
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+    environment:
+      CLICKHOUSE_SKIP_USER_SETUP: "1"
+      CLICKHOUSE_WATCHDOG_ENABLE: "0"
+      TZ: ${CH_TZ:-UTC}
+    volumes:
+      - storage-clickhouse-data:/var/lib/clickhouse
+      - storage-clickhouse-logs:/var/log/clickhouse-server
+      - storage-clickhouse-backup:/var/lib/clickhouse-backup
+      - ./components/storage/clickhouse/config.d/00-listen.xml:/etc/clickhouse-server/config.d/00-listen.xml:ro
+      - ./components/storage/clickhouse/config.d/10-logger.xml:/etc/clickhouse-server/config.d/10-logger.xml:ro
+      - ./components/storage/clickhouse/config.d/20-memory.xml:/etc/clickhouse-server/config.d/20-memory.xml:ro
+      - ./components/storage/clickhouse/config.d/30-query-limits.xml:/etc/clickhouse-server/config.d/30-query-limits.xml:ro
+      - ./components/storage/clickhouse/config.d/40-backups.xml:/etc/clickhouse-server/config.d/40-backups.xml:ro
+      - ./components/storage/clickhouse/config.d/50-system-logs.xml:/etc/clickhouse-server/config.d/50-system-logs.xml:ro
+      - ./components/storage/clickhouse/users.d/00-profiles.xml:/etc/clickhouse-server/users.d/00-profiles.xml:ro
+      - ./components/storage/clickhouse/users.d/10-default-lockdown.xml:/etc/clickhouse-server/users.d/10-default-lockdown.xml:ro
+      - ./runtime/clickhouse/users.d/20-users.xml:/etc/clickhouse-server/users.d/20-users.xml:ro
+      - ./runtime/clickhouse/client/health.xml:/etc/clickhouse-client/footprint-health.xml:ro
+      - ./runtime/clickhouse/client/admin.xml:/etc/clickhouse-client/footprint-admin.xml:ro
+      - ./runtime/clickhouse/client/migration.xml:/etc/clickhouse-client/footprint-migration.xml:ro
+      - ./runtime/clickhouse/client/importer.xml:/etc/clickhouse-client/footprint-importer.xml:ro
+      - ./runtime/clickhouse/client/viewer.xml:/etc/clickhouse-client/footprint-viewer.xml:ro
+      - ./components/storage/clickhouse/healthcheck.sh:/usr/local/bin/footprint-ch-healthcheck:ro
+    networks:
+      - footprint
+    healthcheck:
+      test: ["CMD", "/bin/sh", "/usr/local/bin/footprint-ch-healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 90s
+    labels:
+      footprint.component: storage/clickhouse
+      footprint.layer: storage
+      footprint.role: clickhouse-server
+
+volumes:
+  storage-clickhouse-data:
+    labels:
+      footprint.component: storage/clickhouse
+      footprint.volume: data
+  storage-clickhouse-logs:
+    labels:
+      footprint.component: storage/clickhouse
+      footprint.volume: logs
+  storage-clickhouse-backup:
+    labels:
+      footprint.component: storage/clickhouse
+      footprint.volume: backup

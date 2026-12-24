@@ -1,0 +1,28 @@
+<clickhouse>
+    <!-- Keep the default disk and add a separate backup disk so the image
+         entrypoint can chown /var/lib/clickhouse-backup (uid clickhouse). -->
+    <storage_configuration>
+        <disks>
+            <default>
+                <keep_free_space_bytes>1073741824</keep_free_space_bytes>
+            </default>
+            <backups>
+                <type>local</type>
+                <path>/var/lib/clickhouse-backup/</path>
+            </backups>
+        </disks>
+        <policies>
+            <default>
+                <volumes>
+                    <default>
+                        <disk>default</disk>
+                    </default>
+                </volumes>
+            </default>
+        </policies>
+    </storage_configuration>
+    <backups>
+        <allowed_disk>backups</allowed_disk>
+        <allowed_path>/var/lib/clickhouse-backup/</allowed_path>
+    </backups>
+</clickhouse>

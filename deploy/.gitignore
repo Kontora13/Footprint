@@ -1,0 +1,7 @@
+.env
+secrets/*
+!secrets/README.md
+runtime/*
+!runtime/README.md
+*.password
+*password*.txt

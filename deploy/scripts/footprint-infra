@@ -1,0 +1,407 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Управление инфраструктурой Footprint. Не выводит секреты.
+set -euo pipefail
+
+LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")/lib" && pwd)"
+# shellcheck disable=SC1091
+source "$LIB/common.sh"
+# shellcheck disable=SC1091
+source "$LIB/compose.sh"
+# shellcheck disable=SC1091
+source "$LIB/secrets.sh"
+# shellcheck disable=SC1091
+source "$LIB/clickhouse.sh"
+
+DEPLOY_DIR="$(deploy_dir)"
+PROJECT="${FOOTPRINT_COMPOSE_PROJECT:-footprint}"
+ENV_FILE=""
+COMPONENTS=()
+FOOTPRINT_DRY_RUN="${FOOTPRINT_DRY_RUN:-0}"
+COMPONENTS_SET=0
+PROJECT_SET=0
+
+usage() {
+  cat <<'EOF'
+footprint-infra — управление инфраструктурой Footprint
+
+Использование:
+  footprint-infra [опции] КОМАНДА [аргументы]
+
+Опции:
+  --env-file FILE          Файл переменных (по умолчанию deploy/.env, если есть)
+  --project NAME           Имя Compose-проекта
+  --components ID[,ID]     Компоненты, например storage/clickhouse
+  --publish none|loopback  Публикация портов (по умолчанию none)
+  --dry-run, --plan        Показать действия без запуска и без вывода секретов
+  -h, --help               Справка
+
+Команды:
+  init-secrets     Создать файлы паролей, если их нет
+  plan             Показать файлы Compose, сервисы и проверки
+  up               Запустить выбранные компоненты и bootstrap
+  bootstrap        Повторить идемпотентный bootstrap
+  status           Состояние стека
+  logs [ID]        Журналы компонента или всего стека
+  stop [ID]        Остановить сервисы (тома сохраняются)
+  down             Остановить стек, тома сохраняются
+  disable ID       Убрать компонент из выбора и остановить только его сервисы
+  diagnose         Диск, память, parts, merges, коды ошибок
+  purge            Удалить тома (нужны --i-understand-data-loss и --backup-ok)
+  version          Версия оболочки
+
+Примеры:
+  ./scripts/footprint-infra init-secrets
+  ./scripts/footprint-infra up --components storage/clickhouse
+  ./scripts/footprint-infra status
+  ./scripts/footprint-infra logs storage/clickhouse
+  ./scripts/footprint-infra stop storage/clickhouse
+EOF
+}
+
+validate_project_name() {
+  [[ $PROJECT =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || die "некорректное имя проекта: $PROJECT"
+}
+
+prepare_env() {
+  validate_project_name
+  if [ -n "$ENV_FILE" ]; then
+    [ -f "$ENV_FILE" ] || die "нет --env-file: $ENV_FILE"
+    load_env_file "$ENV_FILE"
+  elif [ -f "$DEPLOY_DIR/.env" ]; then
+    load_env_file "$DEPLOY_DIR/.env"
+  else
+    load_env_file "$DEPLOY_DIR/.env.example"
+  fi
+  if [ "$PROJECT_SET" != "1" ]; then
+    PROJECT="${FOOTPRINT_COMPOSE_PROJECT:-$PROJECT}"
+  fi
+  validate_project_name
+  if [ "${PUBLISH_SET:-0}" != "1" ]; then
+    CH_PUBLISH="${CH_PUBLISH:-none}"
+  fi
+}
+
+need_docker() {
+  require_cmd docker openssl python3
+  docker compose version >/dev/null 2>&1 || die "нужен Docker Compose v2"
+}
+
+resolve_components_for_up() {
+  if [ "$COMPONENTS_SET" = "1" ]; then
+    parse_components "$(IFS=,; echo "${COMPONENTS[*]}")"
+    return
+  fi
+  if [ -n "${FOOTPRINT_COMPONENTS:-}" ]; then
+    parse_components "$FOOTPRINT_COMPONENTS"
+    return
+  fi
+  if [ -f "$(selection_file)" ]; then
+    load_selection
+    return
+  fi
+  die "укажите --components layer/id"
+}
+
+cmd_init_secrets() {
+  prepare_env
+  require_cmd openssl python3
+  init_secrets
+}
+
+cmd_plan() {
+  prepare_env
+  need_docker
+  resolve_components_for_up
+  log "проект: $PROJECT"
+  log "компоненты: $(IFS=,; echo "${COMPONENTS[*]}")"
+  log "публикация портов: ${CH_PUBLISH:-none}"
+  compose_files_args
+  log "файлы Compose:"
+  local f
+  for f in "${COMPOSE_FILE_ARGS[@]}"; do
+    [ "$f" = "-f" ] && continue
+    log "  $f"
+  done
+  if have_clickhouse_component; then
+    local name path
+    for name in "${SECRET_NAMES[@]}"; do
+      path="$(password_file_for "$name")"
+      if [ -f "$path" ]; then
+        log "секрет $(basename "$path"): есть (содержимое не выводится)"
+      else
+        log "секрет $(basename "$path"): ОТСУТСТВУЕТ"
+      fi
+    done
+  fi
+  if have_clickhouse_component && [ "${CH_PUBLISH:-none}" = "loopback" ]; then
+    log "проверка портов 127.0.0.1:${CH_HTTP_PORT:-8123} и ${CH_NATIVE_PORT:-9000}"
+    check_loopback_ports_free
+  fi
+  if have_clickhouse_component; then
+    require_secrets_for_clickhouse
+    prepare_clickhouse_runtime
+  fi
+  compose_config_quiet
+  log "docker compose config: OK"
+  if ! is_dry_run; then
+    log "сервисы:"
+    list_service_names | sed 's/^/  /'
+  else
+    log "dry-run: compose config проверен, контейнеры не запускаются"
+  fi
+}
+
+cmd_up() {
+  prepare_env
+  need_docker
+  resolve_components_for_up
+  if have_clickhouse_component; then
+    require_secrets_for_clickhouse
+    check_loopback_ports_free
+    prepare_clickhouse_runtime
+  fi
+  if is_dry_run; then
+    cmd_plan
+    log "plan: docker compose up -d (без --remove-orphans)"
+    log "plan: bootstrap (если есть ClickHouse)"
+    return 0
+  fi
+  compose_config_quiet
+  if ! compose_cmd up -d; then
+    err "запуск завершился с ошибкой. Тома не удалялись."
+    compose_cmd ps || true
+    err "повтор: footprint-infra up --components $(IFS=,; echo "${COMPONENTS[*]}")"
+    exit 1
+  fi
+  save_selection
+  if have_clickhouse_component; then
+    if ! bootstrap_clickhouse; then
+      err "контейнер запущен, bootstrap не завершён. Данные сохранены."
+      err "повтор: footprint-infra bootstrap"
+      exit 1
+    fi
+  fi
+  compose_cmd ps
+  log "готово. status: footprint-infra status"
+}
+
+cmd_bootstrap() {
+  prepare_env
+  need_docker
+  if [ "$COMPONENTS_SET" != "1" ]; then
+    load_selection
+  else
+    parse_components "$(IFS=,; echo "${COMPONENTS[*]}")"
+  fi
+  have_clickhouse_component || die "bootstrap сейчас определён только для storage/clickhouse"
+  require_secrets_for_clickhouse
+  prepare_clickhouse_runtime
+  bootstrap_clickhouse
+}
+
+cmd_status() {
+  prepare_env
+  need_docker
+  if [ "$COMPONENTS_SET" != "1" ]; then
+    load_selection
+  fi
+  compose_cmd ps
+  if have_clickhouse_component; then
+    local health
+    health="$(compose_cmd ps --format '{{.Health}}' --status running 2>/dev/null | head -n1 || true)"
+    log "health: ${health:-unknown}"
+    disk_usage_report || true
+  fi
+}
+
+cmd_logs() {
+  prepare_env
+  need_docker
+  if [ "$COMPONENTS_SET" != "1" ]; then
+    load_selection
+  fi
+  local id=${1:-}
+  if [ -n "$id" ]; then
+    validate_component_id "$id"
+    compose_cmd logs --tail=200 "$(service_for_component "$id")"
+  else
+    compose_cmd logs --tail=200
+  fi
+}
+
+cmd_stop() {
+  prepare_env
+  need_docker
+  if [ "$COMPONENTS_SET" != "1" ]; then
+    load_selection
+  fi
+  local id=${1:-}
+  if is_dry_run; then
+    log "plan: docker compose stop ${id:-<стек>} (тома сохраняются)"
+    return 0
+  fi
+  if [ -n "$id" ]; then
+    validate_component_id "$id"
+    compose_cmd stop "$(service_for_component "$id")"
+  else
+    compose_cmd stop
+  fi
+}
+
+cmd_down() {
+  prepare_env
+  need_docker
+  if [ "$COMPONENTS_SET" != "1" ]; then
+    load_selection
+  fi
+  if is_dry_run; then
+    log "plan: docker compose down (без -v, без --remove-orphans)"
+    return 0
+  fi
+  compose_cmd down
+  log "тома сохранены"
+}
+
+cmd_disable() {
+  local id=${1:-}
+  [ -n "$id" ] || die "укажите ID компонента"
+  prepare_env
+  need_docker
+  load_selection
+  validate_component_id "$id"
+  local svc
+  svc="$(service_for_component "$id")"
+  if is_dry_run; then
+    log "plan: остановить $svc и убрать $id из выбора"
+    return 0
+  fi
+  compose_cmd stop "$svc" || true
+  local remaining=()
+  local c
+  for c in "${COMPONENTS[@]}"; do
+    [ "$c" = "$id" ] || remaining+=("$c")
+  done
+  COMPONENTS=("${remaining[@]}")
+  if [ "${#COMPONENTS[@]}" -eq 0 ]; then
+    rm -f "$(selection_file)"
+    log "выбор пуст; сервисы компонента $id остановлены, тома сохранены"
+    return 0
+  fi
+  save_selection
+  log "компонент $id исключён из выбора и остановлен"
+}
+
+cmd_diagnose() {
+  prepare_env
+  need_docker
+  if [ "$COMPONENTS_SET" != "1" ]; then
+    load_selection
+  fi
+  diagnose_clickhouse
+}
+
+cmd_purge() {
+  local understand=0 backup_ok=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --i-understand-data-loss) understand=1 ;;
+      --backup-ok) backup_ok=1 ;;
+      *) die "неизвестный аргумент purge: $1" ;;
+    esac
+    shift
+  done
+  prepare_env
+  need_docker
+  load_selection
+  [ "$understand" = "1" ] || die "purge требует --i-understand-data-loss"
+  [ "$backup_ok" = "1" ] || die "purge требует --backup-ok (подтвердите, что проверенный бэкап существует)"
+  if is_dry_run; then
+    log "plan: docker compose down -v (уничтожение томов проекта $PROJECT)"
+    return 0
+  fi
+  err "последнее предупреждение: тома проекта $PROJECT будут удалены"
+  compose_cmd down -v
+  rm -f "$(selection_file)"
+  log "тома удалены"
+}
+
+# Argument parsing
+COMMAND=""
+COMMAND_ARGS=()
+PUBLISH_SET=0
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --env-file)
+      [ $# -ge 2 ] || die "--env-file требует путь"
+      ENV_FILE="$2"
+      shift 2
+      ;;
+    --project)
+      [ $# -ge 2 ] || die "--project требует имя"
+      PROJECT="$2"
+      FOOTPRINT_COMPOSE_PROJECT="$2"
+      PROJECT_SET=1
+      shift 2
+      ;;
+    --components)
+      [ $# -ge 2 ] || die "--components требует список"
+      COMPONENTS_SET=1
+      parse_components "$2"
+      shift 2
+      ;;
+    --publish)
+      [ $# -ge 2 ] || die "--publish требует none|loopback"
+      CH_PUBLISH="$2"
+      PUBLISH_SET=1
+      shift 2
+      ;;
+    --dry-run | --plan)
+      FOOTPRINT_DRY_RUN=1
+      shift
+      ;;
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    --)
+      shift
+      COMMAND_ARGS+=("$@")
+      break
+      ;;
+    -*)
+      die "неизвестная опция: $1"
+      ;;
+    *)
+      if [ -z "$COMMAND" ]; then
+        COMMAND=$1
+        shift
+      else
+        COMMAND_ARGS+=("$1")
+        shift
+      fi
+      ;;
+  esac
+done
+
+[ -n "$COMMAND" ] || { usage; exit 1; }
+# keep shellcheck happy about unused
+: "${PUBLISH_SET}"
+
+case "$COMMAND" in
+  init-secrets) cmd_init_secrets ;;
+  plan) FOOTPRINT_DRY_RUN=1; cmd_plan ;;
+  up) cmd_up ;;
+  bootstrap) cmd_bootstrap ;;
+  status) cmd_status ;;
+  logs) cmd_logs "${COMMAND_ARGS[@]+"${COMMAND_ARGS[@]}"}" ;;
+  stop) cmd_stop "${COMMAND_ARGS[@]+"${COMMAND_ARGS[@]}"}" ;;
+  down) cmd_down ;;
+  disable) cmd_disable "${COMMAND_ARGS[@]+"${COMMAND_ARGS[@]}"}" ;;
+  diagnose) cmd_diagnose ;;
+  purge) cmd_purge "${COMMAND_ARGS[@]+"${COMMAND_ARGS[@]}"}" ;;
+  version) log "$FOOTPRINT_INFRA_VERSION" ;;
+  help) usage ;;
+  *) die "неизвестная команда: $COMMAND" ;;
+esac

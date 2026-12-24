@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Restore into a separate Compose project by default. Refuses to overwrite the live stack.
+set -euo pipefail
+
+LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")/lib" && pwd)"
+# shellcheck disable=SC1091
+source "$LIB/common.sh"
+# shellcheck disable=SC1091
+source "$LIB/compose.sh"
+# shellcheck disable=SC1091
+source "$LIB/secrets.sh"
+# shellcheck disable=SC1091
+source "$LIB/clickhouse.sh"
+
+DEPLOY_DIR="$(deploy_dir)"
+PROJECT="${FOOTPRINT_COMPOSE_PROJECT:-footprint}"
+ENV_FILE=""
+FROM=""
+TARGET_PROJECT=""
+OVERWRITE=0
+
+usage() {
+  cat <<'EOF'
+clickhouse-restore — RESTORE DATABASE footprint из native BACKUP
+
+Использование:
+  clickhouse-restore --from NAME.zip --target-project PROJECT
+      [--env-file FILE] [--i-understand-overwrite]
+
+По умолчанию восстановление идёт в другой Compose-проект.
+Перезапись выбранного рабочего проекта запрещена без --i-understand-overwrite.
+EOF
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --from) FROM=$2; shift 2 ;;
+    --target-project) TARGET_PROJECT=$2; shift 2 ;;
+    --project) PROJECT=$2; shift 2 ;;
+    --env-file) ENV_FILE=$2; shift 2 ;;
+    --i-understand-overwrite) OVERWRITE=1 ;;
+    -h|--help) usage; exit 0 ;;
+    *) die "неизвестный аргумент: $1" ;;
+  esac
+done
+
+[ -n "$FROM" ] || die "укажите --from NAME.zip"
+[ -n "$TARGET_PROJECT" ] || die "укажите --target-project (отдельный проект восстановления)"
+[[ $TARGET_PROJECT =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || die "некорректный --target-project"
+
+if [ -n "$ENV_FILE" ]; then
+  load_env_file "$ENV_FILE"
+elif [ -f "$DEPLOY_DIR/.env" ]; then
+  load_env_file "$DEPLOY_DIR/.env"
+fi
+
+live_project="$PROJECT"
+if [ -f "$(selection_file)" ]; then
+  # shellcheck disable=SC1090
+  source "$(selection_file)"
+  live_project="${FOOTPRINT_COMPOSE_PROJECT:-$PROJECT}"
+fi
+
+if [ "$TARGET_PROJECT" = "$live_project" ] && [ "$OVERWRITE" != "1" ]; then
+  die "отказ: --target-project совпадает с рабочим проектом ($live_project). Выберите другой проект или передайте --i-understand-overwrite"
+fi
+
+zip_name="$(basename "$FROM")"
+[[ $zip_name =~ \.zip$ ]] || die "--from должен быть файлом .zip"
+
+# If FROM is an existing host path, copy it into the target container after up.
+host_src=""
+if [ -f "$FROM" ]; then
+  host_src="$(cd "$(dirname "$FROM")" && pwd)/$(basename "$FROM")"
+fi
+
+PROJECT="$TARGET_PROJECT"
+FOOTPRINT_COMPOSE_PROJECT="$TARGET_PROJECT"
+COMPONENTS=(storage/clickhouse)
+: "${COMPONENTS[@]}"
+CH_PUBLISH="${CH_PUBLISH:-none}"
+
+require_cmd docker openssl python3
+require_secrets_for_clickhouse
+prepare_clickhouse_runtime
+compose_config_quiet
+log "запуск проекта восстановления: $TARGET_PROJECT"
+compose_cmd up -d
+bootstrap_clickhouse
+
+if [ -n "$host_src" ]; then
+  docker cp "$host_src" "$(compose_cmd ps -q "$CH_SERVICE"):/var/lib/clickhouse-backup/$zip_name"
+  compose_cmd exec -T -u root "$CH_SERVICE" chown clickhouse:clickhouse "/var/lib/clickhouse-backup/$zip_name"
+  compose_cmd exec -T -u root "$CH_SERVICE" chmod 640 "/var/lib/clickhouse-backup/$zip_name"
+else
+  # Copy from live project's backup volume via a temporary container if needed.
+  if [ "$TARGET_PROJECT" != "$live_project" ]; then
+    die "файл $FROM не найден на хосте; укажите путь к .zip (docker cp из рабочего тома: docker compose -p $live_project cp storage-clickhouse:/var/lib/clickhouse-backup/$zip_name ./$zip_name)"
+  fi
+fi
+
+settings=""
+if [ -n "${CH_BACKUP_PASSWORD_FILE:-}" ]; then
+  local_pw_file="$(resolve_path "$DEPLOY_DIR" "$CH_BACKUP_PASSWORD_FILE")"
+  if [ -f "$local_pw_file" ]; then
+    zip_pw="$(read_secret_file "$local_pw_file")"
+    settings=" SETTINGS password=$(sql_quote "$zip_pw")"
+  fi
+fi
+
+log "DROP DATABASE footprint на проекте восстановления, затем RESTORE"
+ch_exec_sql "DROP DATABASE IF EXISTS footprint"
+if ! ch_exec_sql "RESTORE DATABASE footprint FROM File('/var/lib/clickhouse-backup/$zip_name')$settings"; then
+  die "RESTORE не выполнен"
+fi
+log "восстановление завершено в проекте $TARGET_PROJECT"
+ch_exec_sql "SELECT database, name FROM system.tables WHERE database='footprint' FORMAT TSV"

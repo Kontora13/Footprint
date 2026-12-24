@@ -1,0 +1,13 @@
+# Shared Footprint infrastructure network.
+# This file starts no storage, visualization or collection services.
+# Combine it with component compose files via an explicit -f list:
+#   docker compose -f compose.yaml -f components/storage/clickhouse/compose.yaml ...
+# Do not use Compose profiles as mutually exclusive product modes.
+# Relative paths in every file are resolved from this directory.
+
+networks:
+  footprint:
+    driver: bridge
+    labels:
+      footprint.platform: "1"
+      footprint.layer: operations

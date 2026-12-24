@@ -1,0 +1,22 @@
+<clickhouse>
+    <profiles>
+        <footprint_admin>
+            <max_memory_usage>8000000000</max_memory_usage>
+            <max_execution_time>120</max_execution_time>
+            <max_partitions_per_insert_block>100</max_partitions_per_insert_block>
+        </footprint_admin>
+        <footprint_health>
+            <readonly>1</readonly>
+            <max_execution_time>5</max_execution_time>
+            <max_result_rows>1</max_result_rows>
+            <max_result_bytes>64</max_result_bytes>
+            <max_memory_usage>67108864</max_memory_usage>
+        </footprint_health>
+        <footprint_default_locked>
+            <readonly>1</readonly>
+            <allow_ddl>0</allow_ddl>
+            <max_result_rows>0</max_result_rows>
+            <max_execution_time>1</max_execution_time>
+        </footprint_default_locked>
+    </profiles>
+</clickhouse>

@@ -1,0 +1,16 @@
+<clickhouse>
+    <users>
+        <default>
+            <networks replace="replace">
+                <ip>127.0.0.1</ip>
+                <ip>::1</ip>
+            </networks>
+            <profile>footprint_default_locked</profile>
+            <quota>default</quota>
+            <access_management>0</access_management>
+            <named_collection_control>0</named_collection_control>
+            <show_named_collections>0</show_named_collections>
+            <show_named_collections_secrets>0</show_named_collections_secrets>
+        </default>
+    </users>
+</clickhouse>

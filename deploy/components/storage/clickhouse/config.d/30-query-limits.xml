@@ -1,0 +1,9 @@
+<clickhouse>
+    <max_concurrent_queries>16</max_concurrent_queries>
+    <!-- Default 512 schedule threads exhaust RAM in a 4–16 GiB container. -->
+    <background_schedule_pool_size>16</background_schedule_pool_size>
+    <background_message_broker_schedule_pool_size>4</background_message_broker_schedule_pool_size>
+    <background_distributed_schedule_pool_size>4</background_distributed_schedule_pool_size>
+    <background_buffer_flush_schedule_pool_size>4</background_buffer_flush_schedule_pool_size>
+    <background_merges_mutations_concurrency_ratio>2</background_merges_mutations_concurrency_ratio>
+</clickhouse>
